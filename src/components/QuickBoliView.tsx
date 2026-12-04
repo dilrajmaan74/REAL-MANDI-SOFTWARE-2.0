@@ -2,7 +2,11 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
+  Edit3,
+  FileText,
   Lock,
   MessageCircle,
   Plus,
@@ -22,6 +26,8 @@ import {
 import {
   computeNextAamadStatus,
   computeSlipBalance,
+  getBoliBagsSplit,
+  normalizeISODate,
   validateBoliAgainstSlip,
 } from '../lib/balance';
 import {useCrop} from '../lib/cropContext';
@@ -31,13 +37,20 @@ import {TEXT} from '../lib/i18n';
 import {
   formatPartyLabel,
   getPartiesForMain,
+  getRelationLabel,
   isLinkedParty,
   resolveMainKisanId,
   resolvePartyAndMain,
 } from '../lib/linkedParties';
 import {makePdf} from '../lib/pdf';
 import {downloadPdfBlob, sharePdf} from '../lib/share';
-import {buildBoliSlipHtml} from '../lib/slipHtml';
+import {
+  buildBoliSlipHtml,
+  buildDailyBoliReportHtml,
+  type DailyBoliReportAgencyGroup,
+  type DailyBoliReportEntry,
+  type DailyBoliReportParams,
+} from '../lib/slipHtml';
 import {buildDocMessage} from '../lib/templates';
 import {KisanAvatar} from './KisanAvatar';
 import type {
@@ -70,6 +83,9 @@ interface QuickBoliRow {
   old_bags: string;
   new_bags: string;
   weight_qtl: string;
+  editingBoliId?: string;
+  editingJformId?: string;
+  editingJformNo?: string;
 }
 
 interface QuickBoliDraft {
@@ -78,6 +94,30 @@ interface QuickBoliDraft {
   topRate?: string;
   topRateTouched?: boolean;
   rows: QuickBoliRow[];
+}
+
+interface EditingBatchContext {
+  date: string;
+  buyerId?: string;
+  buyerName?: string;
+  boliIds: string[];
+  originalAamadIds: string[];
+  jformsByBoliId: Record<string, {id: string; jform_no: string; remarks: string}>;
+}
+
+interface LetterheadMeta {
+  mandiName: string;
+  mcLicenseNo: string;
+}
+
+interface DeleteConfirmTarget {
+  date: string;
+  buyerId?: string;
+  buyerName?: string;
+  items: SavedBoliResult[];
+  totalBags: number;
+  totalQtl: number;
+  totalAmount: number;
 }
 
 interface PendingSlipInfo {
@@ -207,7 +247,8 @@ function buildPendingSlipsData(
   boliRows: Boli[],
   cropSettings: FirmCropSetting[],
   isSingleCrop: boolean,
-  singleCrop?: CropCode | null
+  singleCrop?: CropCode | null,
+  excludeBoliIds?: Set<string>
 ) {
   const sortedAamad = [...aamadRows]
     .filter((slip) => !slip.is_deleted)
@@ -223,7 +264,12 @@ function buildPendingSlipsData(
   for (const slip of sortedAamad) {
     if (isSingleCrop && singleCrop && slip.crop_code !== singleCrop) continue;
 
-    const bal = computeSlipBalance(slip, boliRows, cropSettings);
+    const bal = computeSlipBalance(
+      slip,
+      boliRows,
+      cropSettings,
+      excludeBoliIds && excludeBoliIds.size > 0 ? {excludeBoliIds} : undefined
+    );
     const remQtl =
       bal.balanceQtl !== null
         ? Math.max(0, bal.balanceQtl)
@@ -309,10 +355,12 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
   const seasonKey = settings?.season_year || '2026-27';
   const draftPrefKey = `quick_boli_draft_${activeFirm.id}_${seasonKey}_${crop}`;
   const lastRatesPrefKey = `quick_boli_last_rates_${activeFirm.id}`;
+  const letterheadPrefKey = `quick_boli_letterhead_${activeFirm.id}`;
 
   const [kisans, setKisans] = useState<Kisan[]>([]);
   const [aamadList, setAamadList] = useState<Aamad[]>([]);
   const [boliList, setBoliList] = useState<Boli[]>([]);
+  const [jformsList, setJformsList] = useState<JForm[]>([]);
   const [buyers, setBuyers] = useState<Buyer[]>([]);
   const [photoMap, setPhotoMap] = useState<Map<string, string>>(() => new Map());
   const [loading, setLoading] = useState(true);
@@ -326,11 +374,22 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
   const [rows, setRows] = useState<QuickBoliRow[]>(() => createEmptyRows(10, ''));
   const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null);
 
+  const [letterheadMeta, setLetterheadMeta] = useState<LetterheadMeta>({
+    mandiName: '',
+    mcLicenseNo: '',
+  });
+  const [expandedDates, setExpandedDates] = useState<Set<string>>(() => new Set());
+  const [editingContext, setEditingContext] = useState<EditingBatchContext | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmTarget | null>(null);
+  const [deletingBatch, setDeletingBatch] = useState(false);
+
   const [savingAll, setSavingAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedBatch, setSavedBatch] = useState<SavedBoliResult[]>([]);
   const [printSlips, setPrintSlips] = useState<SavedBoliResult[]>([]);
+  const [printReport, setPrintReport] = useState<DailyBoliReportParams | null>(null);
   const [busySlipId, setBusySlipId] = useState<string | null>(null);
+  const [busyReportKey, setBusyReportKey] = useState<string | null>(null);
 
   // Floating Kisan + Linked Party type-ahead dropdown
   const [dropdownRowIdx, setDropdownRowIdx] = useState<number | null>(null);
@@ -356,23 +415,45 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
 
   const loadInitialData = useCallback(async () => {
     setLoading(true);
+    setError(null);
+    setEditingContext(null);
+    setSavedBatch([]);
+    setDeleteConfirm(null);
+    setPrintReport(null);
+    setPrintSlips([]);
     try {
-      const [kisanRows, aamadRows, boliRows, buyerRows, photos, savedRatesPref, savedDraft] =
-        await Promise.all([
-          db.list<Kisan>('kisan', activeFirm.id),
-          db.list<Aamad>('aamad', activeFirm.id),
-          db.list<Boli>('boli', activeFirm.id),
-          db.list<Buyer>('buyers', activeFirm.id),
-          db.getPhotoMap(activeFirm.id),
-          db.getPref<Record<string, number>>(lastRatesPrefKey, {}),
-          db.getPref<QuickBoliDraft | null>(draftPrefKey, null),
-        ]);
+      const [
+        kisanRows,
+        aamadRows,
+        boliRows,
+        jformRows,
+        buyerRows,
+        photos,
+        savedRatesPref,
+        savedDraft,
+        savedLetterhead,
+      ] = await Promise.all([
+        db.list<Kisan>('kisan', activeFirm.id),
+        db.list<Aamad>('aamad', activeFirm.id),
+        db.list<Boli>('boli', activeFirm.id),
+        db.list<JForm>('jforms', activeFirm.id),
+        db.list<Buyer>('buyers', activeFirm.id),
+        db.getPhotoMap(activeFirm.id),
+        db.getPref<Record<string, number>>(lastRatesPrefKey, {}),
+        db.getPref<QuickBoliDraft | null>(draftPrefKey, null),
+        db.getPref<LetterheadMeta>(letterheadPrefKey, {mandiName: '', mcLicenseNo: ''}),
+      ]);
 
       setKisans(kisanRows);
       setAamadList(aamadRows);
       setBoliList(boliRows);
+      setJformsList(jformRows);
       setBuyers(buyerRows);
       setPhotoMap(photos);
+      setLetterheadMeta({
+        mandiName: savedLetterhead?.mandiName || '',
+        mcLicenseNo: savedLetterhead?.mcLicenseNo || '',
+      });
 
       // Build latest rate map per agency+crop from saved pref + most recent Boli records
       const mergedRates: Record<string, number> = {...(savedRatesPref || {})};
@@ -445,15 +526,15 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [activeFirm.id, draftPrefKey, lastRatesPrefKey, singleCrop, todayISO]);
+  }, [activeFirm.id, draftPrefKey, lastRatesPrefKey, letterheadPrefKey, singleCrop, todayISO]);
 
   useEffect(() => {
     loadInitialData();
   }, [loadInitialData]);
 
-  // Auto-save draft locally
+  // Auto-save draft locally (skip while editing a previously saved batch)
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || editingContext) return;
     const timer = window.setTimeout(async () => {
       await db.setPref<QuickBoliDraft>(draftPrefKey, {
         date: entryDate,
@@ -465,7 +546,7 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
       setDraftSavedAt(new Date().toISOString());
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [hydrated, draftPrefKey, entryDate, topBuyerId, topRate, topRateTouched, rows]);
+  }, [hydrated, editingContext, draftPrefKey, entryDate, topBuyerId, topRate, topRateTouched, rows]);
 
   // Close floating Kisan dropdown on outside click / scroll
   useEffect(() => {
@@ -497,10 +578,23 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
   const selectableBuyers = activeBuyers.length > 0 ? activeBuyers : buyers;
   const buyerMap = useMemo(() => new Map(buyers.map((b) => [b.id, b])), [buyers]);
 
+  const editingExcludeBoliIds = useMemo(
+    () => (editingContext ? new Set(editingContext.boliIds) : undefined),
+    [editingContext]
+  );
+
   // Pending Aamad slips per kisan computed via src/lib/balance.ts, sorted oldest first
   const pendingSlipsByKisan = useMemo(
-    () => buildPendingSlipsData(aamadList, boliList, cropSettings, isSingleCrop, singleCrop),
-    [aamadList, boliList, cropSettings, isSingleCrop, singleCrop]
+    () =>
+      buildPendingSlipsData(
+        aamadList,
+        boliList,
+        cropSettings,
+        isSingleCrop,
+        singleCrop,
+        editingExcludeBoliIds
+      ),
+    [aamadList, boliList, cropSettings, isSingleCrop, singleCrop, editingExcludeBoliIds]
   );
 
   const getLastRateStr = useCallback(
@@ -536,7 +630,8 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
       slipsByKisan: Map<string, PendingSlipInfo[]>,
       bolisSource: Boli[],
       targetDate: string,
-      batchRatePerQtl: number
+      batchRatePerQtl: number,
+      excludeBoliIds?: Set<string>
     ): QuickBoliRowState[] => {
       const slipTracker = new Map<
         string,
@@ -810,6 +905,7 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
                   boliDate: targetDate,
                   candidateBags: tr.usedBags,
                   existingBolis: bolisSource,
+                  excludeBoliIds,
                 });
                 if (!check.valid) {
                   if (check.code === 'date_before_aamad') {
@@ -864,6 +960,7 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
                 boliDate: targetDate,
                 candidateBags: 0,
                 existingBolis: bolisSource,
+                excludeBoliIds,
               });
               if (!check.valid && check.code === 'date_before_aamad') {
                 dateErrorMsg = `${qb.dateBeforeAamadErr} (${slipInfo.slip.slip_no}: ${formatDateIN(slipInfo.slip.date)})`;
@@ -1399,9 +1496,19 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
         pendingSlipsByKisan,
         boliList,
         entryDate || todayISO,
-        topRateNum
+        topRateNum,
+        editingExcludeBoliIds
       ),
-    [rows, pendingSlipsByKisan, boliList, entryDate, todayISO, topRateNum, computeFifoRowStates]
+    [
+      rows,
+      pendingSlipsByKisan,
+      boliList,
+      entryDate,
+      todayISO,
+      topRateNum,
+      editingExcludeBoliIds,
+      computeFifoRowStates,
+    ]
   );
 
   const summary = useMemo(() => {
@@ -1518,6 +1625,15 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
 
   const handleClearGrid = () => {
     setError(null);
+    setEditingContext(null);
+    setRows(createEmptyRows(10, topBuyerId));
+    setDropdownRowIdx(null);
+  };
+
+  const handleCancelEdit = () => {
+    setError(null);
+    setEditingContext(null);
+    setTopRateTouched(false);
     setRows(createEmptyRows(10, topBuyerId));
     setDropdownRowIdx(null);
   };
@@ -1563,20 +1679,23 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
         db.list<Aamad>('aamad', activeFirm.id),
       ]);
 
+      const excludeSet = editingContext ? new Set(editingContext.boliIds) : undefined;
       const saveDate = entryDate || todayISO;
       const freshSlipsByKisan = buildPendingSlipsData(
         latestAamad,
         latestBoli,
         cropSettings,
         isSingleCrop,
-        singleCrop
+        singleCrop,
+        excludeSet
       );
       const freshStates = computeFifoRowStates(
         rows,
         freshSlipsByKisan,
         latestBoli,
         saveDate,
-        topRateNum
+        topRateNum,
+        excludeSet
       );
 
       // Race-safe re-check against fresh DB state via balance.ts
@@ -1596,6 +1715,7 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
             boliDate: saveDate,
             candidateBags: chunk.cumulativeSlipUsedBags,
             existingBolis: latestBoli,
+            excludeBoliIds: excludeSet,
           });
           if (!v.valid) {
             setError(
@@ -1613,64 +1733,140 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
 
       let nextJNum = getMaxJFormNumber(allJformsIncludingDeleted) + 1;
       const createdResults: SavedBoliResult[] = [];
-      const affectedAamadIds = new Set<string>();
+      const affectedAamadIds = new Set<string>(editingContext?.originalAamadIds || []);
       const nextRatesMap: Record<string, number> = {...lastRatesByAgencyCrop};
+      const unusedOriginalBoliIds = new Set<string>(editingContext?.boliIds || []);
 
       for (let i = 0; i < rows.length; i++) {
         const fs = freshStates[i];
         if (fs.empty || !fs.valid) continue;
         const r = rows[i];
 
-        for (const chunk of fs.allocations) {
+        for (let chunkIdx = 0; chunkIdx < fs.allocations.length; chunkIdx++) {
+          const chunk = fs.allocations[chunkIdx];
           const slip = chunk.slip;
-          const savedBoli = await db.save<Boli>('boli', {
-            firm_id: activeFirm.id,
-            date: saveDate,
-            aamad_id: slip.id,
-            kisan_id: slip.kisan_id,
-            party_kisan_id: r.party_kisan_id || slip.kisan_id,
-            crop_code: slip.crop_code,
-            buyer_id: r.buyer_id,
-            rate_per_qtl: chunk.ratePerQtl,
-            weight_qtl: chunk.weightQtl,
-            bags: chunk.totalBags,
-            old_bags: chunk.oldBags,
-            new_bags: chunk.newBags,
-            total_amount: chunk.amount,
-            commission_rate: chunk.commRate,
-            commission_amount: chunk.commissionAmount,
-            net_for_kisan: chunk.netForKisan,
-          });
+          const canReuseOriginal =
+            Boolean(editingContext) &&
+            chunkIdx === 0 &&
+            Boolean(r.editingBoliId) &&
+            unusedOriginalBoliIds.has(r.editingBoliId!);
 
-          const jformNo = `J${String(nextJNum).padStart(4, '0')}`;
-          nextJNum += 1;
+          if (canReuseOriginal && r.editingBoliId) {
+            unusedOriginalBoliIds.delete(r.editingBoliId);
+            const origJfMeta = editingContext?.jformsByBoliId[r.editingBoliId];
 
-          const savedJform = await db.save<JForm>('jforms', {
-            firm_id: activeFirm.id,
-            jform_no: jformNo,
-            boli_id: savedBoli.id,
-            date: savedBoli.date,
-            kisan_id: savedBoli.kisan_id,
-            party_kisan_id: savedBoli.party_kisan_id,
-            crop_code: savedBoli.crop_code,
-            bags: savedBoli.bags,
-            old_bags: chunk.oldBags,
-            new_bags: chunk.newBags,
-            weight_qtl: savedBoli.weight_qtl,
-            rate_per_qtl: savedBoli.rate_per_qtl,
-            amount: savedBoli.total_amount,
-            remarks: '',
-          });
+            const savedBoli = await db.save<Boli>('boli', {
+              id: r.editingBoliId,
+              firm_id: activeFirm.id,
+              date: saveDate,
+              aamad_id: slip.id,
+              kisan_id: slip.kisan_id,
+              party_kisan_id: r.party_kisan_id || slip.kisan_id,
+              crop_code: slip.crop_code,
+              buyer_id: r.buyer_id,
+              rate_per_qtl: chunk.ratePerQtl,
+              weight_qtl: chunk.weightQtl,
+              bags: chunk.totalBags,
+              old_bags: chunk.oldBags,
+              new_bags: chunk.newBags,
+              total_amount: chunk.amount,
+              commission_rate: chunk.commRate,
+              commission_amount: chunk.commissionAmount,
+              net_for_kisan: chunk.netForKisan,
+            });
 
-          if (chunk.ratePerQtl > 0) {
-            nextRatesMap[rateKey(r.buyer_id, slip.crop_code)] = chunk.ratePerQtl;
+            const existingJformId = r.editingJformId || origJfMeta?.id || '';
+            const preservedJformNo =
+              r.editingJformNo || origJfMeta?.jform_no || `J${String(nextJNum++).padStart(4, '0')}`;
+
+            const savedJform = await db.save<JForm>('jforms', {
+              ...(existingJformId ? {id: existingJformId} : {}),
+              firm_id: activeFirm.id,
+              jform_no: preservedJformNo,
+              boli_id: savedBoli.id,
+              date: savedBoli.date,
+              kisan_id: savedBoli.kisan_id,
+              party_kisan_id: savedBoli.party_kisan_id,
+              crop_code: savedBoli.crop_code,
+              bags: savedBoli.bags,
+              old_bags: chunk.oldBags,
+              new_bags: chunk.newBags,
+              weight_qtl: savedBoli.weight_qtl,
+              rate_per_qtl: savedBoli.rate_per_qtl,
+              amount: savedBoli.total_amount,
+              remarks: origJfMeta?.remarks || '',
+            });
+
+            if (chunk.ratePerQtl > 0) {
+              nextRatesMap[rateKey(r.buyer_id, slip.crop_code)] = chunk.ratePerQtl;
+            }
+            affectedAamadIds.add(slip.id);
+            createdResults.push({
+              boli: savedBoli,
+              jform: savedJform,
+              slipNo: slip.slip_no,
+            });
+          } else {
+            const savedBoli = await db.save<Boli>('boli', {
+              firm_id: activeFirm.id,
+              date: saveDate,
+              aamad_id: slip.id,
+              kisan_id: slip.kisan_id,
+              party_kisan_id: r.party_kisan_id || slip.kisan_id,
+              crop_code: slip.crop_code,
+              buyer_id: r.buyer_id,
+              rate_per_qtl: chunk.ratePerQtl,
+              weight_qtl: chunk.weightQtl,
+              bags: chunk.totalBags,
+              old_bags: chunk.oldBags,
+              new_bags: chunk.newBags,
+              total_amount: chunk.amount,
+              commission_rate: chunk.commRate,
+              commission_amount: chunk.commissionAmount,
+              net_for_kisan: chunk.netForKisan,
+            });
+
+            const jformNo = `J${String(nextJNum).padStart(4, '0')}`;
+            nextJNum += 1;
+
+            const savedJform = await db.save<JForm>('jforms', {
+              firm_id: activeFirm.id,
+              jform_no: jformNo,
+              boli_id: savedBoli.id,
+              date: savedBoli.date,
+              kisan_id: savedBoli.kisan_id,
+              party_kisan_id: savedBoli.party_kisan_id,
+              crop_code: savedBoli.crop_code,
+              bags: savedBoli.bags,
+              old_bags: chunk.oldBags,
+              new_bags: chunk.newBags,
+              weight_qtl: savedBoli.weight_qtl,
+              rate_per_qtl: savedBoli.rate_per_qtl,
+              amount: savedBoli.total_amount,
+              remarks: '',
+            });
+
+            if (chunk.ratePerQtl > 0) {
+              nextRatesMap[rateKey(r.buyer_id, slip.crop_code)] = chunk.ratePerQtl;
+            }
+            affectedAamadIds.add(slip.id);
+            createdResults.push({
+              boli: savedBoli,
+              jform: savedJform,
+              slipNo: slip.slip_no,
+            });
           }
-          affectedAamadIds.add(slip.id);
-          createdResults.push({
-            boli: savedBoli,
-            jform: savedJform,
-            slipNo: slip.slip_no,
-          });
+        }
+      }
+
+      // Soft-delete any rows removed while editing a saved batch
+      if (editingContext && unusedOriginalBoliIds.size > 0) {
+        for (const unusedBoliId of unusedOriginalBoliIds) {
+          await db.remove('boli', unusedBoliId);
+          const jfMeta = editingContext.jformsByBoliId[unusedBoliId];
+          if (jfMeta?.id) {
+            await db.remove('jforms', jfMeta.id);
+          }
         }
       }
 
@@ -1693,16 +1889,19 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
       }
 
       // Refresh local lists & clear grid for next batch
-      const [refreshedAamad, refreshedBoli] = await Promise.all([
+      const [refreshedAamad, refreshedBoli, refreshedJforms] = await Promise.all([
         db.list<Aamad>('aamad', activeFirm.id),
         db.list<Boli>('boli', activeFirm.id),
+        db.list<JForm>('jforms', activeFirm.id),
       ]);
       setAamadList(refreshedAamad);
       setBoliList(refreshedBoli);
+      setJformsList(refreshedJforms);
       setLastRatesByAgencyCrop(nextRatesMap);
       await db.setPref(lastRatesPrefKey, nextRatesMap);
 
       const cleared = createEmptyRows(10, topBuyerId);
+      setEditingContext(null);
       setRows(cleared);
       await db.setPref<QuickBoliDraft>(draftPrefKey, {
         date: saveDate,
@@ -1712,11 +1911,473 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
         rows: cleared,
       });
       setSavedBatch(createdResults);
+      setExpandedDates((prev) => {
+        const nextSet = new Set(prev);
+        nextSet.add(saveDate);
+        return nextSet;
+      });
       setDropdownRowIdx(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save Boli batch');
     } finally {
       setSavingAll(false);
+    }
+  };
+
+  // Saved list grouped by date (descending) then agency
+  const savedDateGroups = useMemo(() => {
+    const aamadById = new Map(aamadList.map((a) => [a.id, a]));
+    const jformByBoliId = new Map(
+      jformsList.filter((jf) => !jf.is_deleted).map((jf) => [jf.boli_id, jf])
+    );
+
+    const activeBolis = boliList.filter((b) => {
+      if (b.is_deleted) return false;
+      if (isSingleCrop && singleCrop && b.crop_code !== singleCrop) return false;
+      return true;
+    });
+
+    const byDate = new Map<string, SavedBoliResult[]>();
+    for (const b of activeBolis) {
+      const dateStr = normalizeISODate(b.date) || b.date;
+      const existingJf = jformByBoliId.get(b.id);
+      const slip = aamadById.get(b.aamad_id);
+      const split = getBoliBagsSplit(b);
+      const fallbackJf: JForm = existingJf || {
+        id: '',
+        firm_id: b.firm_id,
+        jform_no: '—',
+        boli_id: b.id,
+        date: b.date,
+        kisan_id: b.kisan_id,
+        party_kisan_id: b.party_kisan_id,
+        crop_code: b.crop_code,
+        bags: split.totalBags,
+        old_bags: split.oldBags,
+        new_bags: split.newBags,
+        weight_qtl: b.weight_qtl,
+        rate_per_qtl: b.rate_per_qtl,
+        amount: b.total_amount,
+        remarks: '',
+        created_at: b.created_at,
+        updated_at: b.updated_at,
+        is_deleted: false,
+      };
+      const arr = byDate.get(dateStr) || [];
+      arr.push({
+        boli: b,
+        jform: fallbackJf,
+        slipNo: slip?.slip_no || '—',
+      });
+      byDate.set(dateStr, arr);
+    }
+
+    return Array.from(byDate.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([date, rawItems]) => {
+        const sortedItems = [...rawItems].sort((a, b) => {
+          const jCmp = (a.jform.jform_no || '').localeCompare(b.jform.jform_no || '');
+          return jCmp !== 0 ? jCmp : a.boli.created_at.localeCompare(b.boli.created_at);
+        });
+
+        const byAgency = new Map<string, SavedBoliResult[]>();
+        for (const item of sortedItems) {
+          const bid = item.boli.buyer_id || '__none__';
+          const list = byAgency.get(bid) || [];
+          list.push(item);
+          byAgency.set(bid, list);
+        }
+
+        const agencies = Array.from(byAgency.entries())
+          .map(([buyerId, items]) => {
+            const buyerName =
+              buyerId === '__none__' ? '—' : buyerMap.get(buyerId)?.name || '—';
+            let oldBags = 0;
+            let newBags = 0;
+            let totalBags = 0;
+            let totalQtl = 0;
+            let totalAmount = 0;
+            for (const it of items) {
+              const split = getBoliBagsSplit(it.boli);
+              oldBags += split.oldBags;
+              newBags += split.newBags;
+              totalBags += split.totalBags;
+              totalQtl = round2(totalQtl + (Number(it.boli.weight_qtl) || 0));
+              totalAmount = round2(totalAmount + (Number(it.boli.total_amount) || 0));
+            }
+            return {
+              buyerId,
+              buyerName,
+              items,
+              entries: items.length,
+              oldBags,
+              newBags,
+              totalBags,
+              totalQtl,
+              totalAmount,
+            };
+          })
+          .sort((a, b) => a.buyerName.localeCompare(b.buyerName));
+
+        let dayOldBags = 0;
+        let dayNewBags = 0;
+        let dayTotalBags = 0;
+        let dayTotalQtl = 0;
+        let dayTotalAmount = 0;
+        for (const ag of agencies) {
+          dayOldBags += ag.oldBags;
+          dayNewBags += ag.newBags;
+          dayTotalBags += ag.totalBags;
+          dayTotalQtl = round2(dayTotalQtl + ag.totalQtl);
+          dayTotalAmount = round2(dayTotalAmount + ag.totalAmount);
+        }
+
+        return {
+          date,
+          items: sortedItems,
+          agencies,
+          entries: sortedItems.length,
+          oldBags: dayOldBags,
+          newBags: dayNewBags,
+          totalBags: dayTotalBags,
+          totalQtl: dayTotalQtl,
+          totalAmount: dayTotalAmount,
+        };
+      });
+  }, [aamadList, boliList, buyerMap, isSingleCrop, jformsList, singleCrop]);
+
+  const updateLetterheadField = (patch: Partial<LetterheadMeta>) => {
+    setLetterheadMeta((prev) => {
+      const next = {...prev, ...patch};
+      void db.setPref(letterheadPrefKey, next);
+      return next;
+    });
+  };
+
+  const toggleDateExpanded = (date: string) => {
+    setExpandedDates((prev) => {
+      const next = new Set(prev);
+      if (next.has(date)) {
+        next.delete(date);
+      } else {
+        next.add(date);
+      }
+      return next;
+    });
+  };
+
+  const buildReportParamsForGroup = useCallback(
+    (date: string, items: SavedBoliResult[], targetBuyerId?: string): DailyBoliReportParams => {
+      const sortedItems = [...items].sort((a, b) => {
+        const jCmp = (a.jform.jform_no || '').localeCompare(b.jform.jform_no || '');
+        return jCmp !== 0 ? jCmp : a.boli.created_at.localeCompare(b.boli.created_at);
+      });
+
+      const byAgency = new Map<string, DailyBoliReportEntry[]>();
+      for (const item of sortedItems) {
+        const {mainKisan, partyKisan} = resolvePartyAndMain(
+          kisanMap,
+          item.boli.kisan_id,
+          item.boli.party_kisan_id
+        );
+        const bid = item.boli.buyer_id || '__none__';
+        const buyerName = bid === '__none__' ? '—' : buyerMap.get(bid)?.name || '—';
+        const kisanDisplay = mainKisan ? `${mainKisan.code} · ${mainKisan.name}` : '—';
+        const linked = Boolean(partyKisan && isLinkedParty(partyKisan));
+        const relLabel = getRelationLabel(
+          linked ? partyKisan?.relation || 'other' : 'self',
+          lang
+        );
+        const partyRelationDisplay = partyKisan
+          ? `${partyKisan.name} (${relLabel})`
+          : mainKisan
+            ? `${mainKisan.name} (${relLabel})`
+            : '—';
+        const split = getBoliBagsSplit(item.boli);
+        const entry: DailyBoliReportEntry = {
+          jformNo: item.jform.jform_no || '—',
+          kisanDisplay,
+          partyRelationDisplay,
+          buyerId: bid,
+          buyerName,
+          cropCode: item.boli.crop_code,
+          oldBags: split.oldBags,
+          newBags: split.newBags,
+          totalBags: split.totalBags,
+          weightQtl: Number(item.boli.weight_qtl) || 0,
+          ratePerQtl: Number(item.boli.rate_per_qtl) || 0,
+          amount: Number(item.boli.total_amount) || 0,
+        };
+        const arr = byAgency.get(bid) || [];
+        arr.push(entry);
+        byAgency.set(bid, arr);
+      }
+
+      const groups: DailyBoliReportAgencyGroup[] = Array.from(byAgency.entries())
+        .map(([buyerId, entries]) => {
+          const buyerName = entries[0]?.buyerName || '—';
+          let oldBags = 0;
+          let newBags = 0;
+          let totalBags = 0;
+          let weightQtl = 0;
+          let amount = 0;
+          for (const e of entries) {
+            oldBags += e.oldBags;
+            newBags += e.newBags;
+            totalBags += e.totalBags;
+            weightQtl = round2(weightQtl + e.weightQtl);
+            amount = round2(amount + e.amount);
+          }
+          return {
+            buyerId,
+            buyerName,
+            entries,
+            oldBags,
+            newBags,
+            totalBags,
+            weightQtl,
+            amount,
+          };
+        })
+        .sort((a, b) => a.buyerName.localeCompare(b.buyerName));
+
+      let totalEntries = 0;
+      let totalOldBags = 0;
+      let totalNewBags = 0;
+      let totalBags = 0;
+      let totalQtl = 0;
+      let totalAmount = 0;
+      for (const g of groups) {
+        totalEntries += g.entries.length;
+        totalOldBags += g.oldBags;
+        totalNewBags += g.newBags;
+        totalBags += g.totalBags;
+        totalQtl = round2(totalQtl + g.weightQtl);
+        totalAmount = round2(totalAmount + g.amount);
+      }
+
+      const toTarget = targetBuyerId
+        ? buyerMap.get(targetBuyerId)?.name || '—'
+        : groups.map((g) => g.buyerName).filter(Boolean).join(', ') || '—';
+
+      return {
+        lang,
+        firm: activeFirm,
+        date,
+        toTarget,
+        mandiName: letterheadMeta.mandiName,
+        mcLicenseNo: letterheadMeta.mcLicenseNo,
+        cropLabel: cropBadgeLabel,
+        groups,
+        totals: {
+          entries: totalEntries,
+          oldBags: totalOldBags,
+          newBags: totalNewBags,
+          totalBags,
+          weightQtl: totalQtl,
+          amount: totalAmount,
+        },
+      };
+    },
+    [activeFirm, buyerMap, cropBadgeLabel, kisanMap, lang, letterheadMeta]
+  );
+
+  const handleReportAction = async (
+    mode: 'pdf' | 'print' | 'share',
+    date: string,
+    items: SavedBoliResult[],
+    targetBuyerId?: string
+  ) => {
+    if (items.length === 0) return;
+    const reportParams = buildReportParamsForGroup(date, items, targetBuyerId);
+    if (mode === 'print') {
+      setPrintSlips([]);
+      setPrintReport(reportParams);
+      window.setTimeout(() => {
+        window.print();
+      }, 60);
+      return;
+    }
+
+    const busyKey = `${date}_${targetBuyerId || 'all'}_${mode}`;
+    setBusyReportKey(busyKey);
+    try {
+      const html = buildDailyBoliReportHtml(reportParams);
+      const buyerSlug = targetBuyerId
+        ? `_${(buyerMap.get(targetBuyerId)?.name || 'agency').replace(/[^a-zA-Z0-9_-]/g, '_')}`
+        : '';
+      const filename = `daily_boli_report_${date}${buyerSlug}.pdf`;
+      const blob = await makePdf(html, filename, {
+        firm: activeFirm,
+        dateLabel: formatDateIN(date),
+        cropLabel: cropBadgeLabel,
+      });
+
+      if (mode === 'pdf') {
+        downloadPdfBlob(blob, filename);
+      } else {
+        const buyerObj = targetBuyerId ? buyerMap.get(targetBuyerId) : undefined;
+        const msg = buildDocMessage(settings, 'report', {
+          kisan: reportParams.toTarget,
+          firm: activeFirm.name,
+          amount: formatINR(reportParams.totals.amount),
+          date: formatDateIN(date),
+          due: '—',
+          slipno: `Daily Boli Report (${reportParams.totals.entries})`,
+        });
+        await sharePdf(blob, filename, msg, buyerObj?.mobile);
+      }
+    } finally {
+      setBusyReportKey(null);
+    }
+  };
+
+  const handleEditAllGroup = (
+    date: string,
+    items: SavedBoliResult[],
+    targetBuyerId?: string
+  ) => {
+    if (items.length === 0) return;
+    setError(null);
+    setSavedBatch([]);
+    const sortedItems = [...items].sort((a, b) => {
+      const jCmp = (a.jform.jform_no || '').localeCompare(b.jform.jform_no || '');
+      return jCmp !== 0 ? jCmp : a.boli.created_at.localeCompare(b.boli.created_at);
+    });
+
+    const jformsByBoliId: Record<string, {id: string; jform_no: string; remarks: string}> = {};
+    const origAamadSet = new Set<string>();
+
+    const reopenedRows: QuickBoliRow[] = sortedItems.map((it) => {
+      origAamadSet.add(it.boli.aamad_id);
+      jformsByBoliId[it.boli.id] = {
+        id: it.jform.id || '',
+        jform_no: it.jform.jform_no || '',
+        remarks: it.jform.remarks || '',
+      };
+
+      const partyId = it.boli.party_kisan_id || it.boli.kisan_id;
+      const mainId = resolveMainKisanId(partyId, kisanMap) || it.boli.kisan_id;
+      const partyObj = kisanMap.get(partyId) || kisanMap.get(mainId);
+      const split = getBoliBagsSplit(it.boli);
+
+      return {
+        rowKey: makeRowKey(),
+        kisan_id: mainId,
+        kisan_query: partyObj ? formatTypeAheadDisplay(partyObj) : '',
+        party_kisan_id: partyId,
+        buyer_id: it.boli.buyer_id,
+        old_bags: String(split.oldBags),
+        new_bags: String(split.newBags),
+        weight_qtl: Number(it.boli.weight_qtl).toFixed(2),
+        editingBoliId: it.boli.id,
+        editingJformId: it.jform.id || '',
+        editingJformNo: it.jform.jform_no || '',
+      };
+    });
+
+    const firstBuyerId = targetBuyerId || sortedItems[0]?.boli.buyer_id || topBuyerId;
+    const firstRate = sortedItems[0]?.boli.rate_per_qtl;
+    const buyerName = targetBuyerId ? buyerMap.get(targetBuyerId)?.name : undefined;
+
+    setEditingContext({
+      date,
+      buyerId: targetBuyerId,
+      buyerName,
+      boliIds: sortedItems.map((it) => it.boli.id),
+      originalAamadIds: Array.from(origAamadSet),
+      jformsByBoliId,
+    });
+    setEntryDate(date);
+    if (firstBuyerId) {
+      setTopBuyerId(firstBuyerId);
+    }
+    if (firstRate && Number(firstRate) > 0) {
+      setTopRate(String(firstRate));
+      setTopRateTouched(true);
+    }
+    setRows(reopenedRows);
+    setDropdownRowIdx(null);
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  const handleRequestDeleteGroup = (
+    date: string,
+    items: SavedBoliResult[],
+    targetBuyerId?: string
+  ) => {
+    if (items.length === 0) return;
+    let totalBags = 0;
+    let totalQtl = 0;
+    let totalAmount = 0;
+    for (const it of items) {
+      totalBags += getBoliBagsSplit(it.boli).totalBags;
+      totalQtl = round2(totalQtl + (Number(it.boli.weight_qtl) || 0));
+      totalAmount = round2(totalAmount + (Number(it.boli.total_amount) || 0));
+    }
+    setDeleteConfirm({
+      date,
+      buyerId: targetBuyerId,
+      buyerName: targetBuyerId ? buyerMap.get(targetBuyerId)?.name : undefined,
+      items,
+      totalBags,
+      totalQtl,
+      totalAmount,
+    });
+  };
+
+  const handleConfirmDeleteGroup = async () => {
+    if (!deleteConfirm || deletingBatch) return;
+    setDeletingBatch(true);
+    setError(null);
+    try {
+      const affectedAamadIds = new Set<string>();
+      const deletedBoliIds = new Set<string>();
+      for (const it of deleteConfirm.items) {
+        if (it.boli.aamad_id) affectedAamadIds.add(it.boli.aamad_id);
+        deletedBoliIds.add(it.boli.id);
+        await db.remove('boli', it.boli.id);
+        if (it.jform?.id) {
+          await db.remove('jforms', it.jform.id);
+        }
+      }
+
+      const [postBoli, postAamad] = await Promise.all([
+        db.list<Boli>('boli', activeFirm.id),
+        db.list<Aamad>('aamad', activeFirm.id),
+      ]);
+      for (const aid of affectedAamadIds) {
+        const slip = postAamad.find((a) => a.id === aid);
+        if (!slip || slip.is_deleted) continue;
+        const nextStatus: AamadStatus = computeNextAamadStatus(slip, postBoli, cropSettings);
+        if (slip.status !== nextStatus) {
+          await db.save<Aamad>('aamad', {
+            id: slip.id,
+            firm_id: activeFirm.id,
+            status: nextStatus,
+          });
+        }
+      }
+
+      const [refreshedAamad, refreshedBoli, refreshedJforms] = await Promise.all([
+        db.list<Aamad>('aamad', activeFirm.id),
+        db.list<Boli>('boli', activeFirm.id),
+        db.list<JForm>('jforms', activeFirm.id),
+      ]);
+      setAamadList(refreshedAamad);
+      setBoliList(refreshedBoli);
+      setJformsList(refreshedJforms);
+      setSavedBatch((prev) => prev.filter((item) => !deletedBoliIds.has(item.boli.id)));
+      if (editingContext && editingContext.boliIds.some((id) => deletedBoliIds.has(id))) {
+        setEditingContext(null);
+        setRows(createEmptyRows(10, topBuyerId));
+      }
+      setDeleteConfirm(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete Boli entries');
+      setDeleteConfirm(null);
+    } finally {
+      setDeletingBatch(false);
     }
   };
 
@@ -1773,6 +2434,7 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
   };
 
   const triggerPrintSlips = (items: SavedBoliResult[]) => {
+    setPrintReport(null);
     setPrintSlips(items);
     window.setTimeout(() => {
       window.print();
@@ -1825,11 +2487,36 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
             >
               <Save className="h-4 w-4" />
               <span>
-                {savingAll ? qb.savingAll : `${qb.saveAll} (${summary.validRows})`}
+                {savingAll
+                  ? qb.savingAll
+                  : editingContext
+                    ? `${lang === 'pa' ? 'ਅੱਪਡੇਟ ਸੰਭਾਲੋ' : 'Update Saved'} (${summary.validRows})`
+                    : `${qb.saveAll} (${summary.validRows})`}
               </span>
             </button>
           </div>
         </div>
+
+        {editingContext && (
+          <div className="flex flex-col gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2 font-semibold">
+              <Edit3 className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                {lang === 'pa'
+                  ? `ਸੰਪਾਦਨ ਮੋਡ: ${formatDateIN(editingContext.date)}${editingContext.buyerName ? ` · ${editingContext.buyerName}` : ''} (${editingContext.boliIds.length} ਐਂਟਰੀਆਂ) — ਜੇ-ਫਾਰਮ ਨੰਬਰ ਨਹੀਂ ਬਦਲਣਗੇ।`
+                  : `Editing Saved Entries: ${formatDateIN(editingContext.date)}${editingContext.buyerName ? ` · ${editingContext.buyerName}` : ''} (${editingContext.boliIds.length} entries) — J-Form numbers stay unchanged.`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleCancelEdit}
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-amber-400 bg-white px-3 text-xs font-bold text-amber-900 hover:bg-amber-100"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>{lang === 'pa' ? 'ਰੱਦ ਕਰੋ' : 'Cancel Edit'}</span>
+            </button>
+          </div>
+        )}
 
         {!loading && buyers.length === 0 && (
           <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900">
@@ -2056,16 +2743,16 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
           className="overflow-hidden rounded-2xl border border-slate-200 bg-white"
         >
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[980px] border-collapse text-left text-sm">
+            <table className="w-full min-w-[1060px] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
                   <th className="w-12 px-2.5 py-3 text-center">#</th>
                   <th className="min-w-[235px] px-2 py-3">{qb.kisanCol}</th>
                   <th className="w-40 px-2 py-3">{qb.buyerCol}</th>
                   <th className="w-28 px-2 py-3 text-right">{liveLabels.pichliRowsCol}</th>
-                  <th className="w-20 px-2 py-3 text-right">{qb.oldBagsCol}</th>
-                  <th className="w-20 px-2 py-3 text-right">{qb.newBagsCol}</th>
-                  <th className="w-20 px-2 py-3 text-right">{liveLabels.isRowCol}</th>
+                  <th className="w-28 min-w-[112px] px-2 py-3 text-right">{qb.oldBagsCol}</th>
+                  <th className="w-28 min-w-[112px] px-2 py-3 text-right">{qb.newBagsCol}</th>
+                  <th className="w-24 min-w-[90px] px-2 py-3 text-right">{liveLabels.isRowCol}</th>
                   <th className="w-28 px-2 py-3 text-right">{liveLabels.balanceCol}</th>
                   <th className="w-28 px-2 py-3 text-right">{qb.weightCol}</th>
                   <th className="w-32 px-2 py-3 text-right">{qb.amountCol}</th>
@@ -2261,7 +2948,7 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
                             )
                           }
                           onKeyDown={(e) => handleCellKeyDown(e, idx, 2)}
-                          className={`font-mono-num min-h-[40px] w-full rounded-lg border px-2 text-right text-sm focus:outline-none focus:ring-2 ${
+                          className={`font-mono-num min-h-[42px] min-w-[98px] w-full rounded-lg border px-2.5 text-right text-sm font-semibold [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none focus:outline-none focus:ring-2 ${
                             isInvalid && (st.exceedsBags || st.totalBags <= 0)
                               ? 'border-red-400 bg-white text-red-800 focus:border-red-600 focus:ring-red-200'
                               : 'border-slate-200 bg-white text-slate-900 focus:border-[#166534] focus:ring-[#166534]/20'
@@ -2289,7 +2976,7 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
                             )
                           }
                           onKeyDown={(e) => handleCellKeyDown(e, idx, 3)}
-                          className={`font-mono-num min-h-[40px] w-full rounded-lg border px-2 text-right text-sm focus:outline-none focus:ring-2 ${
+                          className={`font-mono-num min-h-[42px] min-w-[98px] w-full rounded-lg border px-2.5 text-right text-sm font-semibold [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none focus:outline-none focus:ring-2 ${
                             isInvalid && (st.exceedsBags || st.totalBags <= 0)
                               ? 'border-red-400 bg-white text-red-800 focus:border-red-600 focus:ring-red-200'
                               : 'border-slate-200 bg-white text-slate-900 focus:border-[#166534] focus:ring-[#166534]/20'
@@ -2541,12 +3228,531 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
             >
               <Save className="h-4 w-4" />
               <span>
-                {savingAll ? qb.savingAll : `${qb.saveAll} (${summary.validRows})`}
+                {savingAll
+                  ? qb.savingAll
+                  : editingContext
+                    ? `${lang === 'pa' ? 'ਅੱਪਡੇਟ ਸੰਭਾਲੋ' : 'Update Saved'} (${summary.validRows})`
+                    : `${qb.saveAll} (${summary.validRows})`}
               </span>
             </button>
           </div>
         </section>
+
+        {/* Saved List Grouped by Date then Agency */}
+        {savedDateGroups.length > 0 && (
+          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between border-b border-slate-200 pb-3.5">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
+                  <FileText className="h-5 w-5 text-[#166534]" />
+                  <span>
+                    {lang === 'pa'
+                      ? 'ਸੰਭਾਲੀਆਂ ਬੋਲੀਆਂ (ਮਿਤੀ ਅਤੇ ਏਜੰਸੀ ਅਨੁਸਾਰ)'
+                      : 'Saved Bolis (By Date & Agency)'}
+                  </span>
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {lang === 'pa'
+                    ? 'ਪੂਰੀ ਸੂਚੀ ਦੇਖਣ ਲਈ ਮਿਤੀ ਤੇ ਕਲਿੱਕ ਕਰੋ। ਦਿਨ ਜਾਂ ਏਜੰਸੀ ਅਨੁਸਾਰ PDF, ਪ੍ਰਿੰਟ, WhatsApp, ਸੰਪਾਦਨ ਜਾਂ ਮਿਟਾਓ।'
+                    : 'Click a date to expand full list below. Export Daily Boli Report, Edit all, or Delete all per day or agency.'}
+                </p>
+              </div>
+
+              {/* Compact Letterhead Inputs for Mandi Name & Market Committee Licence No. */}
+              <div className="flex flex-wrap items-end gap-2.5">
+                <div className="w-44 sm:w-48">
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    {lang === 'pa' ? 'ਮੰਡੀ ਦਾ ਨਾਮ (ਲੈਟਰਹੈੱਡ)' : 'Mandi Name (Letterhead)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={letterheadMeta.mandiName}
+                    placeholder={activeFirm.address || (lang === 'pa' ? 'ਅਨਾਜ ਮੰਡੀ...' : 'Grain Market...')}
+                    onChange={(e) => updateLetterheadField({mandiName: e.target.value})}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-900 focus:border-[#166534] focus:outline-none"
+                  />
+                </div>
+                <div className="w-44 sm:w-48">
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    {lang === 'pa'
+                      ? 'ਮਾਰਕੀਟ ਕਮੇਟੀ ਲਾਇਸੈਂਸ ਨੰ.'
+                      : 'Market Committee Lic. No.'}
+                  </label>
+                  <input
+                    type="text"
+                    value={letterheadMeta.mcLicenseNo}
+                    placeholder={activeFirm.license_no || 'MC Lic. No.'}
+                    onChange={(e) => updateLetterheadField({mcLicenseNo: e.target.value})}
+                    className="font-mono-num min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-900 focus:border-[#166534] focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              {savedDateGroups.map((dayGrp) => {
+                const isExpanded = expandedDates.has(dayGrp.date);
+                const dayBusyPrefix = `${dayGrp.date}_all_`;
+
+                return (
+                  <div
+                    key={dayGrp.date}
+                    className="overflow-hidden rounded-xl border border-slate-200 bg-white"
+                  >
+                    {/* Clickable Day Header Row */}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => toggleDateExpanded(dayGrp.date)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          toggleDateExpanded(dayGrp.date);
+                        }
+                      }}
+                      className="flex cursor-pointer flex-col gap-3 bg-slate-50/90 px-4 py-3 transition-colors hover:bg-emerald-50/40 xl:flex-row xl:items-center xl:justify-between"
+                    >
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-700">
+                          {isExpanded ? (
+                            <ChevronDown className="h-4 w-4 text-[#166534]" />
+                          ) : (
+                            <ChevronRight className="h-4 w-4" />
+                          )}
+                        </span>
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono-num text-sm font-bold text-slate-900">
+                              {formatDateIN(dayGrp.date)}
+                            </span>
+                            <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                              {dayGrp.agencies.length}{' '}
+                              {lang === 'pa' ? 'ਏਜੰਸੀਆਂ' : dayGrp.agencies.length === 1 ? 'agency' : 'agencies'}
+                            </span>
+                            <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-[#166534]">
+                              {dayGrp.entries} {lang === 'pa' ? 'ਐਂਟਰੀਆਂ' : 'entries'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:ml-2">
+                          <span>
+                            <span className="text-slate-500">{qb.totalBagsCol}: </span>
+                            <strong className="font-mono-num text-slate-900">
+                              {formatBagsLabel(dayGrp.totalBags, lang)}
+                            </strong>
+                          </span>
+                          <span>
+                            <span className="text-slate-500">{qb.weightCol}: </span>
+                            <strong className="font-mono-num text-slate-900">
+                              {dayGrp.totalQtl.toFixed(2)}
+                            </strong>
+                          </span>
+                          <span>
+                            <span className="text-slate-500">{qb.totalAmountLabel}: </span>
+                            <strong className="font-mono-num text-[#166534]">
+                              {formatINR(dayGrp.totalAmount)}
+                            </strong>
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Day-level Actions */}
+                      <div
+                        className="flex flex-wrap items-center gap-1.5 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          disabled={busyReportKey !== null}
+                          onClick={() => handleReportAction('pdf', dayGrp.date, dayGrp.items)}
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          <Download className="h-3.5 w-3.5 text-[#166534]" />
+                          <span>
+                            {busyReportKey === `${dayBusyPrefix}pdf`
+                              ? t.pdfShare.generatingPdf
+                              : qb.pdfSlip}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleReportAction('print', dayGrp.date, dayGrp.items)}
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+                        >
+                          <Printer className="h-3.5 w-3.5 text-[#166534]" />
+                          <span>{qb.printSlip}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyReportKey !== null}
+                          onClick={() => handleReportAction('share', dayGrp.date, dayGrp.items)}
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-[#166534] px-2.5 text-xs font-semibold text-white hover:bg-[#14532d] disabled:opacity-50"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          <span>
+                            {busyReportKey === `${dayBusyPrefix}share`
+                              ? t.pdfShare.generatingPdf
+                              : qb.whatsappSlip}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleEditAllGroup(dayGrp.date, dayGrp.items)}
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          <span>{lang === 'pa' ? 'ਸਭ ਸੋਧੋ' : 'Edit all'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRequestDeleteGroup(dayGrp.date, dayGrp.items)}
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 text-xs font-semibold text-red-700 hover:bg-red-100"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{lang === 'pa' ? 'ਸਭ ਮਿਟਾਓ' : 'Delete all'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Agency-wise Summary Rows (Grouped by Date then Agency) */}
+                    <div className="overflow-x-auto border-t border-slate-200">
+                      <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-white text-[11px] font-bold text-slate-500">
+                            <th className="px-3 py-2">{qb.dateLabel}</th>
+                            <th className="px-3 py-2">{qb.buyerCol}</th>
+                            <th className="px-3 py-2 text-right">
+                              {lang === 'pa' ? 'ਐਂਟਰੀਆਂ' : 'Entries'}
+                            </th>
+                            <th className="px-3 py-2 text-right">{qb.totalBagsCol}</th>
+                            <th className="px-3 py-2 text-right">{qb.weightCol}</th>
+                            <th className="px-3 py-2 text-right">{qb.amountCol}</th>
+                            <th className="px-3 py-2 text-right">
+                              {lang === 'pa' ? 'ਕਾਰਵਾਈ' : 'Actions'}
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {dayGrp.agencies.map((ag) => {
+                            const agBusyPrefix = `${dayGrp.date}_${ag.buyerId}_`;
+                            return (
+                              <tr key={ag.buyerId} className="hover:bg-slate-50/70">
+                                <td
+                                  onClick={() => toggleDateExpanded(dayGrp.date)}
+                                  className="font-mono-num cursor-pointer px-3 py-2 font-semibold text-slate-700 hover:text-[#166534]"
+                                >
+                                  {formatDateIN(dayGrp.date)}
+                                </td>
+                                <td className="px-3 py-2 font-bold text-slate-900">
+                                  {ag.buyerName}
+                                </td>
+                                <td className="font-mono-num px-3 py-2 text-right font-semibold text-slate-800">
+                                  {ag.entries}
+                                </td>
+                                <td className="font-mono-num px-3 py-2 text-right font-semibold text-slate-900">
+                                  {ag.totalBags}{' '}
+                                  <span className="text-[10px] font-normal text-slate-500">
+                                    ({at.oldShort}:{ag.oldBags} · {at.newShort}:{ag.newBags})
+                                  </span>
+                                </td>
+                                <td className="font-mono-num px-3 py-2 text-right font-semibold text-slate-900">
+                                  {ag.totalQtl.toFixed(2)}
+                                </td>
+                                <td className="font-mono-num px-3 py-2 text-right font-bold text-[#166534]">
+                                  {formatINR(ag.totalAmount)}
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={busyReportKey !== null}
+                                      onClick={() =>
+                                        handleReportAction(
+                                          'pdf',
+                                          dayGrp.date,
+                                          ag.items,
+                                          ag.buyerId
+                                        )
+                                      }
+                                      className="inline-flex min-h-[30px] items-center gap-1 rounded border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                                    >
+                                      <Download className="h-3 w-3 text-[#166534]" />
+                                      <span>
+                                        {busyReportKey === `${agBusyPrefix}pdf`
+                                          ? '...'
+                                          : qb.pdfSlip}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleReportAction(
+                                          'print',
+                                          dayGrp.date,
+                                          ag.items,
+                                          ag.buyerId
+                                        )
+                                      }
+                                      className="inline-flex min-h-[30px] items-center gap-1 rounded border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                                    >
+                                      <Printer className="h-3 w-3 text-[#166534]" />
+                                      <span>{qb.printSlip}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busyReportKey !== null}
+                                      onClick={() =>
+                                        handleReportAction(
+                                          'share',
+                                          dayGrp.date,
+                                          ag.items,
+                                          ag.buyerId
+                                        )
+                                      }
+                                      className="inline-flex min-h-[30px] items-center gap-1 rounded bg-[#166534] px-2 text-[11px] font-semibold text-white hover:bg-[#14532d] disabled:opacity-50"
+                                    >
+                                      <MessageCircle className="h-3 w-3" />
+                                      <span>
+                                        {busyReportKey === `${agBusyPrefix}share`
+                                          ? '...'
+                                          : 'WA'}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleEditAllGroup(dayGrp.date, ag.items, ag.buyerId)
+                                      }
+                                      className="inline-flex min-h-[30px] items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                                    >
+                                      <Edit3 className="h-3 w-3" />
+                                      <span>{lang === 'pa' ? 'ਸੋਧੋ' : 'Edit all'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleRequestDeleteGroup(
+                                          dayGrp.date,
+                                          ag.items,
+                                          ag.buyerId
+                                        )
+                                      }
+                                      className="inline-flex min-h-[30px] items-center gap-1 rounded border border-red-200 bg-red-50 px-2 text-[11px] font-semibold text-red-700 hover:bg-red-100"
+                                    >
+                                      <Trash2 className="h-3 w-3" />
+                                      <span>{lang === 'pa' ? 'ਮਿਟਾਓ' : 'Delete all'}</span>
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Expanded Full List for That Day */}
+                    {isExpanded && (
+                      <div className="border-t border-emerald-200 bg-emerald-50/20 p-3 sm:p-4">
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-xs font-bold text-[#166534]">
+                            {lang === 'pa'
+                              ? `${formatDateIN(dayGrp.date)} ਦੀ ਪੂਰੀ ਬੋਲੀ ਸੂਚੀ (${dayGrp.entries})`
+                              : `Full Boli List — ${formatDateIN(dayGrp.date)} (${dayGrp.entries})`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => triggerPrintSlips(dayGrp.items)}
+                            className="inline-flex min-h-[30px] items-center gap-1 rounded border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            <Printer className="h-3 w-3 text-[#166534]" />
+                            <span>{qb.printAllSlips}</span>
+                          </button>
+                        </div>
+
+                        <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                          <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+                            <thead>
+                              <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-600">
+                                <th className="px-2.5 py-2 text-center">#</th>
+                                <th className="px-2.5 py-2">{bt.jformNo}</th>
+                                <th className="px-2.5 py-2">{qb.kisanCol}</th>
+                                <th className="px-2.5 py-2">{bt.party}</th>
+                                <th className="px-2.5 py-2">{qb.buyerCol}</th>
+                                <th className="px-2.5 py-2">{bt.crop}</th>
+                                <th className="px-2.5 py-2 text-right">{qb.oldBagsCol}</th>
+                                <th className="px-2.5 py-2 text-right">{qb.newBagsCol}</th>
+                                <th className="px-2.5 py-2 text-right">{qb.totalBagsCol}</th>
+                                <th className="px-2.5 py-2 text-right">{qb.weightCol}</th>
+                                <th className="px-2.5 py-2 text-right">{bt.ratePerQtl}</th>
+                                <th className="px-2.5 py-2 text-right">{qb.amountCol}</th>
+                                <th className="px-2.5 py-2 text-right">
+                                  {lang === 'pa' ? 'ਪਰਚੀ' : 'Slip'}
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {dayGrp.items.map((item, idx) => {
+                                const {mainKisan, partyKisan} = resolvePartyAndMain(
+                                  kisanMap,
+                                  item.boli.kisan_id,
+                                  item.boli.party_kisan_id
+                                );
+                                const buyer = buyerMap.get(item.boli.buyer_id);
+                                const split = getBoliBagsSplit(item.boli);
+                                const linked = Boolean(partyKisan && isLinkedParty(partyKisan));
+                                const relLabel = getRelationLabel(
+                                  linked ? partyKisan?.relation || 'other' : 'self',
+                                  lang
+                                );
+                                const partyDisp = partyKisan
+                                  ? `${partyKisan.name} (${relLabel})`
+                                  : mainKisan
+                                    ? `${mainKisan.name} (${relLabel})`
+                                    : '—';
+
+                                return (
+                                  <tr key={item.boli.id} className="hover:bg-slate-50/70">
+                                    <td className="font-mono-num px-2.5 py-2 text-center text-slate-500">
+                                      {idx + 1}
+                                    </td>
+                                    <td className="font-mono-num px-2.5 py-2 font-bold text-[#166534]">
+                                      {item.jform.jform_no}
+                                    </td>
+                                    <td className="px-2.5 py-2 font-semibold text-slate-900">
+                                      {mainKisan ? `${mainKisan.code} · ${mainKisan.name}` : '—'}
+                                    </td>
+                                    <td className="px-2.5 py-2 text-slate-700">{partyDisp}</td>
+                                    <td className="px-2.5 py-2 font-semibold text-slate-800">
+                                      {buyer?.name || '—'}
+                                    </td>
+                                    <td className="px-2.5 py-2 text-slate-700">
+                                      {t.crops[item.boli.crop_code]}
+                                    </td>
+                                    <td className="font-mono-num px-2.5 py-2 text-right">
+                                      {split.oldBags}
+                                    </td>
+                                    <td className="font-mono-num px-2.5 py-2 text-right">
+                                      {split.newBags}
+                                    </td>
+                                    <td className="font-mono-num px-2.5 py-2 text-right font-bold">
+                                      {split.totalBags}
+                                    </td>
+                                    <td className="font-mono-num px-2.5 py-2 text-right">
+                                      {Number(item.boli.weight_qtl).toFixed(2)}
+                                    </td>
+                                    <td className="font-mono-num px-2.5 py-2 text-right">
+                                      {formatINR(item.boli.rate_per_qtl)}
+                                    </td>
+                                    <td className="font-mono-num px-2.5 py-2 text-right font-bold text-[#166534]">
+                                      {formatINR(item.boli.total_amount)}
+                                    </td>
+                                    <td className="px-2.5 py-2 text-right">
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => triggerPrintSlips([item])}
+                                          title={qb.printSlip}
+                                          className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                                        >
+                                          <Printer className="h-3.5 w-3.5 text-[#166534]" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={busySlipId !== null}
+                                          onClick={() =>
+                                            handleSlipPdfOrShare(item, 'download')
+                                          }
+                                          title={qb.pdfSlip}
+                                          className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                                        >
+                                          <Download className="h-3.5 w-3.5 text-[#166534]" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={busySlipId !== null}
+                                          onClick={() => handleSlipPdfOrShare(item, 'share')}
+                                          title={qb.whatsappSlip}
+                                          className="inline-flex h-7 w-7 items-center justify-center rounded bg-[#166534] text-white hover:bg-[#14532d] disabled:opacity-50"
+                                        >
+                                          <MessageCircle className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
       </div>
+
+      {/* Delete All Confirmation Modal */}
+      {deleteConfirm && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+            <h3 className="text-lg font-bold text-slate-900">
+              {lang === 'pa' ? 'ਬੋਲੀਆਂ ਮਿਟਾਉਣ ਦੀ ਪੁਸ਼ਟੀ ਕਰੋ' : 'Confirm Delete Bolis'}
+            </h3>
+            <p className="mt-2 text-sm text-slate-600">
+              {lang === 'pa'
+                ? `ਕੀ ਤੁਸੀਂ ${formatDateIN(deleteConfirm.date)}${deleteConfirm.buyerName ? ` (${deleteConfirm.buyerName})` : ''} ਦੀਆਂ ਸਾਰੀਆਂ ${deleteConfirm.items.length} ਬੋਲੀਆਂ ਅਤੇ ਜੇ-ਫਾਰਮ ਸਾਫਟ-ਡਿਲੀਟ ਕਰਨਾ ਚਾਹੁੰਦੇ ਹੋ? ਆਮਦ ਅਤੇ ਕਿਸਾਨ ਬਕਾਏ ਆਪਣੇ ਆਪ ਦੁਬਾਰਾ ਗਿਣੇ ਜਾਣਗੇ।`
+                : `Soft-delete all ${deleteConfirm.items.length} Boli & J-Form entries for ${formatDateIN(deleteConfirm.date)}${deleteConfirm.buyerName ? ` (${deleteConfirm.buyerName})` : ''}? Slip & Kisan balances will recalculate automatically.`}
+            </p>
+            <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
+              <div className="flex justify-between">
+                <span>{qb.totalBagsCol}:</span>
+                <strong className="font-mono-num">
+                  {formatBagsLabel(deleteConfirm.totalBags, lang)}
+                </strong>
+              </div>
+              <div className="mt-1 flex justify-between">
+                <span>{qb.weightCol}:</span>
+                <strong className="font-mono-num">{deleteConfirm.totalQtl.toFixed(2)} Qtl</strong>
+              </div>
+              <div className="mt-1 flex justify-between">
+                <span>{qb.totalAmountLabel}:</span>
+                <strong className="font-mono-num text-[#166534]">
+                  {formatINR(deleteConfirm.totalAmount)}
+                </strong>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingBatch}
+                onClick={() => setDeleteConfirm(null)}
+                className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={deletingBatch}
+                onClick={handleConfirmDeleteGroup}
+                className="min-h-[42px] rounded-xl bg-red-600 px-4 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-60"
+              >
+                {deletingBatch
+                  ? lang === 'pa'
+                    ? 'ਮਿਟਾਇਆ ਜਾ ਰਿਹਾ...'
+                    : 'Deleting...'
+                  : lang === 'pa'
+                    ? 'ਹਾਂ, ਸਭ ਮਿਟਾਓ'
+                    : 'Yes, Delete All'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Floating Kisan Type-Ahead Dropdown */}
       {dropdownRowIdx !== null && dropdownRect && (
@@ -2625,207 +3831,449 @@ export const QuickBoliView: React.FC<QuickBoliViewProps> = ({
         </div>
       )}
 
-      {/* A4 Print Sheet (Single Slip or All Slips, 1 A4 per Slip) */}
+      {/* A4 Print Sheet (Daily Boli Report Letterhead OR Individual Slips) */}
       <div className="print-sheet hidden text-slate-900 print:block">
-        {printSlips.map((item, idx) => {
-          const {mainKisan, partyKisan} = resolvePartyAndMain(
-            kisanMap,
-            item.boli.kisan_id,
-            item.boli.party_kisan_id
-          );
-          const buyer = buyerMap.get(item.boli.buyer_id);
-          const oldB = item.boli.old_bags ?? 0;
-          const newB = item.boli.new_bags ?? item.boli.bags;
-          const firmMeta = [
-            activeFirm.address,
-            activeFirm.mobile ? `M: ${activeFirm.mobile}` : '',
-            activeFirm.license_no ? `Lic: ${activeFirm.license_no}` : '',
-          ]
-            .filter(Boolean)
-            .join(' · ');
-          const photoUrl = settings?.show_kisan_photo_on_slips
-            ? photoMap.get(partyKisan?.id || '') || photoMap.get(mainKisan?.id || '')
-            : undefined;
-
-          return (
-            <div
-              key={item.boli.id}
-              style={
-                idx < printSlips.length - 1
-                  ? {breakAfter: 'page', pageBreakAfter: 'always'}
-                  : undefined
-              }
-              className="py-2 text-xs text-slate-900"
-            >
-              <div className="flex items-start justify-between border-b-2 border-[#166534] pb-3">
-                <div className="flex items-center gap-3">
+        {printReport ? (
+          <div className="py-1 text-[11px] text-slate-900">
+            <div className="border-b-2 border-[#166534] pb-3 mb-3">
+              <div className="flex items-start justify-between gap-4">
+                <div className="flex items-start gap-3 min-w-0 flex-1">
                   {activeFirm.logo_url ? (
                     <img
                       src={activeFirm.logo_url}
                       alt={activeFirm.name}
-                      className="h-12 w-12 rounded-lg border border-slate-300 object-contain"
+                      className="h-14 w-14 shrink-0 rounded-lg border border-slate-300 object-contain"
                     />
                   ) : null}
-                  <div>
-                    <div className="text-lg font-bold text-[#166534]">{activeFirm.name}</div>
-                    {firmMeta ? (
-                      <div className="mt-0.5 text-[11px] text-slate-600">{firmMeta}</div>
+                  <div className="min-w-0">
+                    <div className="text-xl font-extrabold text-[#166534] leading-tight">
+                      {activeFirm.name}
+                    </div>
+                    {activeFirm.address ? (
+                      <div className="mt-0.5 text-[11px] text-slate-700">
+                        {activeFirm.address}
+                      </div>
                     ) : null}
+                    <div className="mt-0.5 text-[10px] text-slate-600">
+                      {[
+                        activeFirm.mobile
+                          ? `${lang === 'pa' ? 'ਮੋਬਾਈਲ' : 'Mobile'}: ${activeFirm.mobile}`
+                          : '',
+                        activeFirm.license_no
+                          ? `${lang === 'pa' ? 'ਫਰਮ ਲਾਇਸੈਂਸ ਨੰ.' : 'Licence No.'}: ${activeFirm.license_no}`
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || '—'}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-slate-800">
+                      <strong>{lang === 'pa' ? 'ਮੰਡੀ' : 'Mandi'}:</strong>{' '}
+                      {(printReport.mandiName || '').trim() || activeFirm.address || '—'}
+                      {' · '}
+                      <strong>
+                        {lang === 'pa'
+                          ? 'ਮਾਰਕੀਟ ਕਮੇਟੀ ਲਾਇਸੈਂਸ ਨੰ.'
+                          : 'Market Committee Lic. No.'}
+                        :
+                      </strong>{' '}
+                      {(printReport.mcLicenseNo || '').trim() || activeFirm.license_no || '—'}
+                    </div>
                   </div>
                 </div>
-                <div className="text-right">
-                  <div className="text-sm font-bold text-slate-900">
-                    {t.pdfShare.boliSlipTitle}
+
+                <div className="text-right shrink-0">
+                  <div className="text-sm font-extrabold text-slate-900">
+                    {lang === 'pa'
+                      ? 'ਰੋਜ਼ਾਨਾ ਬੋਲੀ ਰਿਪੋਰਟ (Daily Boli Report)'
+                      : 'Daily Boli Report'}
                   </div>
-                  <div className="font-mono-num mt-0.5 font-bold text-[#166534]">
-                    {bt.jformNo}: {item.jform.jform_no}
+                  <div className="font-mono-num mt-0.5 text-xs font-bold text-[#166534]">
+                    {lang === 'pa' ? 'ਮਿਤੀ' : 'Date'}: {formatDateIN(printReport.date)}
                   </div>
-                  <div className="font-mono-num mt-0.5 text-slate-600">
-                    {bt.date}: {formatDateIN(item.boli.date)}
-                  </div>
-                  <div className="mt-0.5 font-bold text-[#166534]">
-                    {t.cropSelector.headingCropPrefix}: {t.crops[item.boli.crop_code]}
-                  </div>
+                  {printReport.cropLabel ? (
+                    <div className="mt-0.5 text-[10px] font-semibold text-slate-600">
+                      {t.cropSelector.headingCropPrefix}: {printReport.cropLabel}
+                    </div>
+                  ) : null}
                 </div>
               </div>
 
-              <div className="mt-3.5 flex items-center gap-3 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2.5">
-                {photoUrl && (
-                  <img
-                    src={photoUrl}
-                    alt={partyKisan?.name || mainKisan?.name || ''}
-                    className="h-12 w-12 shrink-0 rounded-full border border-slate-300 object-cover"
-                  />
-                )}
-                <div className="grid flex-1 grid-cols-2 gap-x-4 gap-y-1.5">
-                  <div>
-                    <span className="text-slate-500">{bt.party}: </span>
-                    <strong>{formatPartyLabel(partyKisan, mainKisan, lang)}</strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-500">{t.kisan.name}: </span>
-                    <strong>
-                      {mainKisan ? `${mainKisan.code} · ${mainKisan.name}` : '—'}
-                    </strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-500">{t.kisan.village}: </span>
-                    <strong>{partyKisan?.village || mainKisan?.village || '—'}</strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-500">{t.kisan.mobile}: </span>
-                    <strong className="font-mono-num">
-                      {partyKisan?.mobile || mainKisan?.mobile || '—'}
-                    </strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-500">{t.kisan.aadhaarLabelShort}: </span>
-                    <strong className="font-mono-num">
-                      {formatMaskedAadhaar(partyKisan?.aadhaar_no || mainKisan?.aadhaar_no) || '—'}
-                    </strong>
-                  </div>
-                </div>
-              </div>
-
-              <table className="mt-3.5 w-full border-collapse border border-slate-300 text-xs">
-                <tbody>
-                  <tr>
-                    <td className="w-2/5 border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
-                      {bt.aamadSlip}
-                    </td>
-                    <td className="font-mono-num border border-slate-300 px-3 py-2 font-semibold">
-                      {item.slipNo}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
-                      {bt.buyer}
-                    </td>
-                    <td className="border border-slate-300 px-3 py-2 font-bold">
-                      {buyer?.name || '—'}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
-                      {bt.crop}
-                    </td>
-                    <td className="border border-slate-300 px-3 py-2 font-semibold">
-                      {t.crops[item.boli.crop_code]}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
-                      {qb.totalBagsCol}
-                    </td>
-                    <td className="font-mono-num border border-slate-300 px-3 py-2 font-semibold">
-                      {formatBagsLabel(item.boli.bags, lang)} ({at.oldShort}: {oldB} ·{' '}
-                      {at.newShort}: {newB})
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
-                      {bt.weightQtl}
-                    </td>
-                    <td className="font-mono-num border border-slate-300 px-3 py-2 font-semibold">
-                      {Number(item.boli.weight_qtl).toFixed(2)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
-                      {bt.ratePerQtl}
-                    </td>
-                    <td className="font-mono-num border border-slate-300 px-3 py-2 font-semibold">
-                      {formatINR(item.boli.rate_per_qtl)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
-                      {bt.totalAmount}
-                    </td>
-                    <td className="font-mono-num border border-slate-300 px-3 py-2 font-bold">
-                      {formatINR(item.boli.total_amount)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
-                      {bt.commission}
-                    </td>
-                    <td className="font-mono-num border border-slate-300 px-3 py-2">
-                      - {formatINR(item.boli.commission_amount)}
-                    </td>
-                  </tr>
-                  <tr className="bg-emerald-50">
-                    <td className="border border-slate-300 px-3 py-2.5 font-bold text-[#166534]">
-                      {bt.netForKisan}
-                    </td>
-                    <td className="font-mono-num border border-slate-300 px-3 py-2.5 text-sm font-bold text-[#166534]">
-                      {formatINR(item.boli.net_for_kisan)}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-
-              <div className="mt-8 flex justify-between px-4 text-[11px] font-semibold text-slate-700">
-                <div className="w-44 border-t border-slate-400 pt-1.5 text-center">
-                  {t.hisaab.arhtiyaSign}
-                </div>
-                <div className="w-44 border-t border-slate-400 pt-1.5 text-center">
-                  {t.hisaab.kisanSign}
-                </div>
-              </div>
-
-              <div className="mt-5 flex justify-between border-t border-slate-300 pt-2 text-[10px] text-slate-500">
-                <span>
-                  {activeFirm.name}
-                  {activeFirm.mobile ? ` · ${activeFirm.mobile}` : ''}
-                </span>
-                <span>
-                  {t.pdfShare.generatedOn}: {formatDateIN(new Date())}
-                </span>
+              <div className="mt-2.5 rounded border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-900">
+                {lang === 'pa'
+                  ? `ਸੇਵਾ ਵਿਖੇ: ${printReport.toTarget} / ਮਾਰਕੀਟ ਕਮੇਟੀ`
+                  : `To: ${printReport.toTarget} / Market Committee`}
               </div>
             </div>
-          );
-        })}
+
+            <table className="w-full border-collapse border border-slate-400 text-[10px]">
+              <thead>
+                <tr className="bg-slate-200 font-bold text-slate-900">
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-center w-8">
+                    {lang === 'pa' ? 'ਲੜੀ' : 'Sr'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-left w-16">
+                    {lang === 'pa' ? 'ਜੇ-ਫਾਰਮ ਨੰ.' : 'J-Form No'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-left">
+                    {lang === 'pa' ? 'ਕਿਸਾਨ' : 'Kisan'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-left">
+                    {lang === 'pa' ? 'ਪਾਰਟੀ (ਰਿਸ਼ਤਾ)' : 'Party (Relation)'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-right w-11">
+                    {lang === 'pa' ? 'ਪੁਰਾਣੀਆਂ' : 'Old'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-right w-11">
+                    {lang === 'pa' ? 'ਨਵੀਆਂ' : 'New'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-right w-14">
+                    {lang === 'pa' ? 'ਕੁੱਲ ਬੋਰੀਆਂ' : 'Total Bags'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-right w-14">
+                    {lang === 'pa' ? 'ਕੁਇੰਟਲ' : 'Qtl'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-right w-16">
+                    {lang === 'pa' ? 'ਰੇਟ' : 'Rate'}
+                  </th>
+                  <th className="border border-slate-400 px-1.5 py-1.5 text-right w-20">
+                    {lang === 'pa' ? 'ਰਕਮ' : 'Amount'}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {(() => {
+                  let sr = 0;
+                  return printReport.groups.map((grp) => (
+                    <React.Fragment key={grp.buyerId}>
+                      <tr className="bg-slate-100 font-bold text-slate-900">
+                        <td colSpan={10} className="border border-slate-300 px-2 py-1 text-[10.5px]">
+                          {lang === 'pa' ? 'ਏਜੰਸੀ / ਖਰੀਦਦਾਰ' : 'Agency / Buyer'}: {grp.buyerName} (
+                          {grp.entries.length})
+                        </td>
+                      </tr>
+                      {grp.entries.map((row, rowIdx) => {
+                        sr += 1;
+                        return (
+                          <tr key={`${grp.buyerId}_${rowIdx}`}>
+                            <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-center">
+                              {sr}
+                            </td>
+                            <td className="font-mono-num border border-slate-300 px-1.5 py-1 font-bold text-[#166534]">
+                              {row.jformNo}
+                            </td>
+                            <td className="border border-slate-300 px-1.5 py-1 font-semibold">
+                              {row.kisanDisplay}
+                            </td>
+                            <td className="border border-slate-300 px-1.5 py-1">
+                              {row.partyRelationDisplay}
+                            </td>
+                            <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right">
+                              {row.oldBags}
+                            </td>
+                            <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right">
+                              {row.newBags}
+                            </td>
+                            <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right font-bold">
+                              {row.totalBags}
+                            </td>
+                            <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right">
+                              {row.weightQtl.toFixed(2)}
+                            </td>
+                            <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right">
+                              {formatINR(row.ratePerQtl)}
+                            </td>
+                            <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right font-bold">
+                              {formatINR(row.amount)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      <tr className="bg-slate-50 font-bold">
+                        <td
+                          colSpan={4}
+                          className="border border-slate-300 px-2 py-1 text-right text-slate-700"
+                        >
+                          {lang === 'pa'
+                            ? `ਉਪ-ਕੁੱਲ — ${grp.buyerName}`
+                            : `Subtotal — ${grp.buyerName}`}{' '}
+                          ({grp.entries.length})
+                        </td>
+                        <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right">
+                          {grp.oldBags}
+                        </td>
+                        <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right">
+                          {grp.newBags}
+                        </td>
+                        <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right text-[#166534]">
+                          {grp.totalBags}
+                        </td>
+                        <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right">
+                          {grp.weightQtl.toFixed(2)}
+                        </td>
+                        <td className="border border-slate-300 px-1.5 py-1 text-right">—</td>
+                        <td className="font-mono-num border border-slate-300 px-1.5 py-1 text-right text-[#166534]">
+                          {formatINR(grp.amount)}
+                        </td>
+                      </tr>
+                    </React.Fragment>
+                  ));
+                })()}
+              </tbody>
+              <tfoot>
+                <tr className="bg-emerald-100 font-extrabold text-[10.5px]">
+                  <td
+                    colSpan={4}
+                    className="border border-slate-400 px-2 py-1.5 text-right text-[#166534]"
+                  >
+                    {lang === 'pa' ? 'ਕੁੱਲ ਜੋੜ (Totals)' : 'Totals'} (
+                    {printReport.totals.entries})
+                  </td>
+                  <td className="font-mono-num border border-slate-400 px-1.5 py-1.5 text-right">
+                    {printReport.totals.oldBags}
+                  </td>
+                  <td className="font-mono-num border border-slate-400 px-1.5 py-1.5 text-right">
+                    {printReport.totals.newBags}
+                  </td>
+                  <td className="font-mono-num border border-slate-400 px-1.5 py-1.5 text-right text-[#166534]">
+                    {printReport.totals.totalBags}
+                  </td>
+                  <td className="font-mono-num border border-slate-400 px-1.5 py-1.5 text-right text-[#166534]">
+                    {printReport.totals.weightQtl.toFixed(2)}
+                  </td>
+                  <td className="border border-slate-400 px-1.5 py-1.5 text-right">—</td>
+                  <td className="font-mono-num border border-slate-400 px-1.5 py-1.5 text-right text-[#166534]">
+                    {formatINR(printReport.totals.amount)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+
+            <div className="mt-10 flex justify-between px-4 text-xs font-bold text-slate-700 break-inside-avoid">
+              <div className="w-52 border-t border-slate-500 pt-1.5 text-center">
+                <div>{lang === 'pa' ? 'ਫਰਮ ਦੇ ਦਸਤਖਤ' : 'Signature for Firm'}</div>
+                <div className="mt-0.5 text-[10px] font-medium text-slate-500">
+                  {activeFirm.name}
+                </div>
+              </div>
+              <div className="w-52 border-t border-slate-500 pt-1.5 text-center">
+                <div>{lang === 'pa' ? 'ਪ੍ਰਾਪਤਕਰਤਾ ਦੇ ਦਸਤਖਤ' : "Receiver's Signature"}</div>
+                <div className="mt-0.5 text-[10px] font-medium text-slate-500">
+                  {printReport.toTarget}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-5 flex justify-between border-t border-slate-300 pt-2 text-[10px] text-slate-500">
+              <span>
+                {activeFirm.name}
+                {activeFirm.mobile ? ` · ${activeFirm.mobile}` : ''}
+              </span>
+              <span>
+                {t.pdfShare.generatedOn}: {formatDateIN(new Date())}
+              </span>
+            </div>
+          </div>
+        ) : (
+          printSlips.map((item, idx) => {
+            const {mainKisan, partyKisan} = resolvePartyAndMain(
+              kisanMap,
+              item.boli.kisan_id,
+              item.boli.party_kisan_id
+            );
+            const buyer = buyerMap.get(item.boli.buyer_id);
+            const oldB = item.boli.old_bags ?? 0;
+            const newB = item.boli.new_bags ?? item.boli.bags;
+            const firmMeta = [
+              activeFirm.address,
+              activeFirm.mobile ? `M: ${activeFirm.mobile}` : '',
+              activeFirm.license_no ? `Lic: ${activeFirm.license_no}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            const photoUrl = settings?.show_kisan_photo_on_slips
+              ? photoMap.get(partyKisan?.id || '') || photoMap.get(mainKisan?.id || '')
+              : undefined;
+
+            return (
+              <div
+                key={item.boli.id}
+                style={
+                  idx < printSlips.length - 1
+                    ? {breakAfter: 'page', pageBreakAfter: 'always'}
+                    : undefined
+                }
+                className="py-2 text-xs text-slate-900"
+              >
+                <div className="flex items-start justify-between border-b-2 border-[#166534] pb-3">
+                  <div className="flex items-center gap-3">
+                    {activeFirm.logo_url ? (
+                      <img
+                        src={activeFirm.logo_url}
+                        alt={activeFirm.name}
+                        className="h-12 w-12 rounded-lg border border-slate-300 object-contain"
+                      />
+                    ) : null}
+                    <div>
+                      <div className="text-lg font-bold text-[#166534]">{activeFirm.name}</div>
+                      {firmMeta ? (
+                        <div className="mt-0.5 text-[11px] text-slate-600">{firmMeta}</div>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-sm font-bold text-slate-900">
+                      {t.pdfShare.boliSlipTitle}
+                    </div>
+                    <div className="font-mono-num mt-0.5 font-bold text-[#166534]">
+                      {bt.jformNo}: {item.jform.jform_no}
+                    </div>
+                    <div className="font-mono-num mt-0.5 text-slate-600">
+                      {bt.date}: {formatDateIN(item.boli.date)}
+                    </div>
+                    <div className="mt-0.5 font-bold text-[#166534]">
+                      {t.cropSelector.headingCropPrefix}: {t.crops[item.boli.crop_code]}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-3.5 flex items-center gap-3 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2.5">
+                  {photoUrl && (
+                    <img
+                      src={photoUrl}
+                      alt={partyKisan?.name || mainKisan?.name || ''}
+                      className="h-12 w-12 shrink-0 rounded-full border border-slate-300 object-cover"
+                    />
+                  )}
+                  <div className="grid flex-1 grid-cols-2 gap-x-4 gap-y-1.5">
+                    <div>
+                      <span className="text-slate-500">{bt.party}: </span>
+                      <strong>{formatPartyLabel(partyKisan, mainKisan, lang)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">{t.kisan.name}: </span>
+                      <strong>
+                        {mainKisan ? `${mainKisan.code} · ${mainKisan.name}` : '—'}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">{t.kisan.village}: </span>
+                      <strong>{partyKisan?.village || mainKisan?.village || '—'}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">{t.kisan.mobile}: </span>
+                      <strong className="font-mono-num">
+                        {partyKisan?.mobile || mainKisan?.mobile || '—'}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">{t.kisan.aadhaarLabelShort}: </span>
+                      <strong className="font-mono-num">
+                        {formatMaskedAadhaar(partyKisan?.aadhaar_no || mainKisan?.aadhaar_no) || '—'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+
+                <table className="mt-3.5 w-full border-collapse border border-slate-300 text-xs">
+                  <tbody>
+                    <tr>
+                      <td className="w-2/5 border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
+                        {bt.aamadSlip}
+                      </td>
+                      <td className="font-mono-num border border-slate-300 px-3 py-2 font-semibold">
+                        {item.slipNo}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
+                        {bt.buyer}
+                      </td>
+                      <td className="border border-slate-300 px-3 py-2 font-bold">
+                        {buyer?.name || '—'}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
+                        {bt.crop}
+                      </td>
+                      <td className="border border-slate-300 px-3 py-2 font-semibold">
+                        {t.crops[item.boli.crop_code]}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
+                        {qb.totalBagsCol}
+                      </td>
+                      <td className="font-mono-num border border-slate-300 px-3 py-2 font-semibold">
+                        {formatBagsLabel(item.boli.bags, lang)} ({at.oldShort}: {oldB} ·{' '}
+                        {at.newShort}: {newB})
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
+                        {bt.weightQtl}
+                      </td>
+                      <td className="font-mono-num border border-slate-300 px-3 py-2 font-semibold">
+                        {Number(item.boli.weight_qtl).toFixed(2)}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
+                        {bt.ratePerQtl}
+                      </td>
+                      <td className="font-mono-num border border-slate-300 px-3 py-2 font-semibold">
+                        {formatINR(item.boli.rate_per_qtl)}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
+                        {bt.totalAmount}
+                      </td>
+                      <td className="font-mono-num border border-slate-300 px-3 py-2 font-bold">
+                        {formatINR(item.boli.total_amount)}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="border border-slate-300 bg-slate-50 px-3 py-2 font-semibold">
+                        {bt.commission}
+                      </td>
+                      <td className="font-mono-num border border-slate-300 px-3 py-2">
+                        - {formatINR(item.boli.commission_amount)}
+                      </td>
+                    </tr>
+                    <tr className="bg-emerald-50">
+                      <td className="border border-slate-300 px-3 py-2.5 font-bold text-[#166534]">
+                        {bt.netForKisan}
+                      </td>
+                      <td className="font-mono-num border border-slate-300 px-3 py-2.5 text-sm font-bold text-[#166534]">
+                        {formatINR(item.boli.net_for_kisan)}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                <div className="mt-8 flex justify-between px-4 text-[11px] font-semibold text-slate-700">
+                  <div className="w-44 border-t border-slate-400 pt-1.5 text-center">
+                    {t.hisaab.arhtiyaSign}
+                  </div>
+                  <div className="w-44 border-t border-slate-400 pt-1.5 text-center">
+                    {t.hisaab.kisanSign}
+                  </div>
+                </div>
+
+                <div className="mt-5 flex justify-between border-t border-slate-300 pt-2 text-[10px] text-slate-500">
+                  <span>
+                    {activeFirm.name}
+                    {activeFirm.mobile ? ` · ${activeFirm.mobile}` : ''}
+                  </span>
+                  <span>
+                    {t.pdfShare.generatedOn}: {formatDateIN(new Date())}
+                  </span>
+                </div>
+              </div>
+            );
+          })
+        )}
       </div>
     </>
   );
