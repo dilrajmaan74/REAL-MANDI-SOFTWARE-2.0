@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    font-family: "Noto Sans Gurmukhi", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --theme-primary: #166534;
+    --theme-primary-hover: #14532d;
+  }
+
+  .font-mono-num {
+    font-family: "JetBrains Mono", "Plus Jakarta Sans", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@media print {
+  @page {
+    size: A4;
+    margin: 12mm;
+  }
+
+  aside,
+  header,
+  nav,
+  .no-print {
+    display: none !important;
+  }
+
+  body,
+  main {
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+    width: 100% !important;
+  }
+
+  .print-sheet {
+    display: block !important;
+  }
+}
+

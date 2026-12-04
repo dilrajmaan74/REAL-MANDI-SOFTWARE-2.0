@@ -1,0 +1,6 @@
+{
+  "name": "Mandi Khata — Punjab Arhtiya Ledger",
+  "description": "Punjab Mandi (Arhtiya) commission agent management PWA in Punjabi (Gurmukhi) and English with multi-firm isolation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
